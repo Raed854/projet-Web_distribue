@@ -1,0 +1,5 @@
+node_modules
+npm-debug.log
+h2_donation_emulation.db
+.git
+.env

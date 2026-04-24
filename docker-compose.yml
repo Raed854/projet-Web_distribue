@@ -1,0 +1,356 @@
+version: '3.8'
+
+services:
+  # ────────────────────────────────────────────────────────────
+  # Infrastructure
+  # ────────────────────────────────────────────────────────────
+  db:
+    image: postgres:16
+    container_name: memoria_db
+    environment:
+      POSTGRES_USER: ${DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres}
+      POSTGRES_DB: ${DB_NAME:-Memorias_db}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres} -d ${DB_NAME:-Memorias_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - memoria-net
+
+  # ────────────────────────────────────────────────────────────
+  # RabbitMQ Broker
+  # ────────────────────────────────────────────────────────────
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    container_name: memoria_rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-guest}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-guest}
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - memoria-net
+
+  # ────────────────────────────────────────────────────────────
+  # Keycloak (Identity & Access Management)
+  # Port 8282 sur l'hote (et a l'interieur du reseau Docker grace a KC_HTTP_PORT).
+  # Realm importe automatiquement depuis ./keycloak/import/*.json au demarrage.
+  # KC_HOSTNAME=localhost pour que le claim `iss` du JWT soit identique
+  # quel que soit l'appelant (navigateur ou conteneur gateway).
+  # ────────────────────────────────────────────────────────────
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    container_name: memoria_keycloak
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KEYCLOAK_ADMIN: ${KEYCLOAK_ADMIN:-admin}
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
+      KC_HTTP_PORT: 8282
+      KC_HOSTNAME: localhost
+      KC_HOSTNAME_PORT: 8282
+      KC_HOSTNAME_STRICT: "false"
+      KC_HOSTNAME_STRICT_HTTPS: "false"
+      KC_HEALTH_ENABLED: "true"
+    ports:
+      - "8282:8282"
+    volumes:
+      - ./keycloak/import:/opt/keycloak/data/import
+      - keycloak_data:/opt/keycloak/data
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/localhost/8282 && echo -e 'GET /realms/master HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -c 20 <&3 | grep -q 200 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 90s
+    networks:
+      - memoria-net
+
+  # ────────────────────────────────────────────────────────────
+  # Eureka Service Registry
+  # ────────────────────────────────────────────────────────────
+  eureka:
+    build: ./EurekaServ/EurekaServ
+    container_name: memoria_eureka
+    ports:
+      - "8761:8761"
+    environment:
+      EUREKA_CLIENT_REGISTER_WITH_EUREKA: "false"
+      EUREKA_CLIENT_FETCH_REGISTRY: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8761/actuator/health || wget -qO- http://localhost:8761/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+    networks:
+      - memoria-net
+
+  # ────────────────────────────────────────────────────────────
+  # API Gateway
+  # ────────────────────────────────────────────────────────────
+  gateway:
+    build: ./Gateway/Gateway
+    container_name: memoria_gateway
+    ports:
+      - "9090:9090"
+    environment:
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: http://eureka:8761/eureka/
+      # Keycloak : split classique issuer-uri vs jwk-set-uri.
+      # - issuer-uri = valeur utilisee pour valider le claim `iss` du JWT.
+      #   Le navigateur obtient le token via http://localhost:8282, donc le JWT
+      #   contient iss=http://localhost:8282/realms/... -> on doit matcher ca.
+      # - jwk-set-uri = URL reellement appelee par la gateway pour recuperer
+      #   les cles publiques. La gateway est dans Docker, donc elle resoud
+      #   `keycloak` via le reseau memoria-net (nom de service -> conteneur).
+      KEYCLOAK_SERVER-URL: http://localhost:8282
+      KEYCLOAK_REALM: Job_Board-Realm
+      SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_ISSUER-URI: http://localhost:8282/realms/Job_Board-Realm
+      SPRING_SECURITY_OAUTH2_RESOURCESERVER_JWT_JWK-SET-URI: http://keycloak:8282/realms/Job_Board-Realm/protocol/openid-connect/certs
+    depends_on:
+      eureka:
+        condition: service_started
+      keycloak:
+        condition: service_started
+    networks:
+      - memoria-net
+
+  # ────────────────────────────────────────────────────────────
+  # Spring Boot Backends
+  # ────────────────────────────────────────────────────────────
+  backend-main:
+    build: ./MemorIA_Backend
+    container_name: memoria_backend_main
+    ports:
+      - "8080:8080"
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/${DB_NAME:-Memorias_db}
+      SPRING_DATASOURCE_USERNAME: ${DB_USER:-postgres}
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD:-postgres}
+      SPRING_JPA_HIBERNATE_DDL_AUTO: update
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: http://eureka:8761/eureka/
+    depends_on:
+      db:
+        condition: service_healthy
+      eureka:
+        condition: service_started
+    restart: on-failure
+    networks:
+      - memoria-net
+
+  backend-2:
+    build: ./MemorIA_Backend2
+    container_name: memoria_backend_2
+    ports:
+      - "8081:8081"
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/${DB_NAME:-Memorias_db}
+      SPRING_DATASOURCE_USERNAME: ${DB_USER:-postgres}
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD:-postgres}
+      SPRING_JPA_HIBERNATE_DDL_AUTO: update
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: http://eureka:8761/eureka/
+      SPRING_RABBITMQ_HOST: rabbitmq
+      SPRING_RABBITMQ_PORT: 5672
+      SPRING_RABBITMQ_USERNAME: ${RABBITMQ_USER:-guest}
+      SPRING_RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-guest}
+    depends_on:
+      db:
+        condition: service_healthy
+      eureka:
+        condition: service_started
+      rabbitmq:
+        condition: service_healthy
+    restart: on-failure
+    networks:
+      - memoria-net
+
+  backend-communaute:
+    build: ./MemorIA_Backendgestioncommunaute
+    container_name: memoria_backend_communaute
+    ports:
+      - "8082:8082"
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/${DB_NAME:-Memorias_db}
+      SPRING_DATASOURCE_USERNAME: ${DB_USER:-postgres}
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD:-postgres}
+      SPRING_JPA_HIBERNATE_DDL_AUTO: update
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: http://eureka:8761/eureka/
+    depends_on:
+      db:
+        condition: service_healthy
+      eureka:
+        condition: service_started
+    restart: on-failure
+    networks:
+      - memoria-net
+
+  backend-activite:
+    build: ./MemorIA_Backendgestionactivitepublication
+    container_name: memoria_backend_activite
+    ports:
+      - "8083:8083"
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/${DB_NAME:-Memorias_db}
+      SPRING_DATASOURCE_USERNAME: ${DB_USER:-postgres}
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD:-postgres}
+      SPRING_JPA_HIBERNATE_DDL_AUTO: update
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: http://eureka:8761/eureka/
+      SPRING_RABBITMQ_HOST: rabbitmq
+      SPRING_RABBITMQ_PORT: 5672
+      SPRING_RABBITMQ_USERNAME: ${RABBITMQ_USER:-guest}
+      SPRING_RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-guest}
+    depends_on:
+      db:
+        condition: service_healthy
+      eureka:
+        condition: service_started
+      rabbitmq:
+        condition: service_healthy
+    restart: on-failure
+    networks:
+      - memoria-net
+
+  backend-jesser:
+    build: ./MemorIA_BackendJesser
+    container_name: memoria_backend_jesser
+    ports:
+      - "8084:8084"
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/${DB_NAME:-Memorias_db}
+      SPRING_DATASOURCE_USERNAME: ${DB_USER:-postgres}
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD:-postgres}
+      SPRING_JPA_HIBERNATE_DDL_AUTO: update
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: http://eureka:8761/eureka/
+    depends_on:
+      db:
+        condition: service_healthy
+      eureka:
+        condition: service_started
+    restart: on-failure
+    networks:
+      - memoria-net
+
+  backend-fatma:
+    build: ./MemorIA_BackendFatma
+    container_name: memoria_backend_fatma
+    ports:
+      - "8085:8085"
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/${DB_NAME:-Memorias_db}
+      SPRING_DATASOURCE_USERNAME: ${DB_USER:-postgres}
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD:-postgres}
+      SPRING_JPA_HIBERNATE_DDL_AUTO: update
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: http://eureka:8761/eureka/
+    depends_on:
+      db:
+        condition: service_healthy
+      eureka:
+        condition: service_started
+    restart: on-failure
+    networks:
+      - memoria-net
+
+  backend-os:
+    build: ./memoria-backendOS
+    container_name: memoria_backend_os
+    ports:
+      - "8087:8087"
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/${DB_NAME:-Memorias_db}
+      SPRING_DATASOURCE_USERNAME: ${DB_USER:-postgres}
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD:-postgres}
+      SPRING_DATASOURCE_DRIVER_CLASS_NAME: org.postgresql.Driver
+      SPRING_JPA_HIBERNATE_DDL_AUTO: update
+      SPRING_JPA_PROPERTIES_HIBERNATE_DIALECT: org.hibernate.dialect.PostgreSQLDialect
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: http://eureka:8761/eureka/
+    depends_on:
+      db:
+        condition: service_healthy
+      eureka:
+        condition: service_started
+    restart: on-failure
+    networks:
+      - memoria-net
+
+  cognitive-module:
+    build: ./cognitive-test-module-beckend
+    container_name: memoria_cognitive
+    ports:
+      - "8090:8090"
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/${DB_NAME:-Memorias_db}
+      SPRING_DATASOURCE_USERNAME: ${DB_USER:-postgres}
+      SPRING_DATASOURCE_PASSWORD: ${DB_PASSWORD:-postgres}
+      SPRING_JPA_HIBERNATE_DDL_AUTO: update
+      EUREKA_CLIENT_SERVICEURL_DEFAULTZONE: http://eureka:8761/eureka/
+    depends_on:
+      db:
+        condition: service_healthy
+      eureka:
+        condition: service_started
+    restart: on-failure
+    networks:
+      - memoria-net
+
+  # ────────────────────────────────────────────────────────────
+  # Node.js Donation Service
+  # ────────────────────────────────────────────────────────────
+  donation:
+    build: ./MemorIA_NodeDonation
+    container_name: memoria_donation
+    ports:
+      - "8086:8086"
+    environment:
+      PORT: 8086
+      EUREKA_HOST: eureka
+      EUREKA_PORT: 8761
+    depends_on:
+      eureka:
+        condition: service_started
+    networks:
+      - memoria-net
+
+  # ────────────────────────────────────────────────────────────
+  # Python Flask Launcher
+  # ────────────────────────────────────────────────────────────
+  python-app:
+    build: ./python code
+    container_name: memoria_python
+    ports:
+      - "5000:5000"
+    networks:
+      - memoria-net
+
+  # ────────────────────────────────────────────────────────────
+  # Angular Frontend (served by nginx)
+  # ────────────────────────────────────────────────────────────
+  frontend:
+    build: ./MemorIA_Frontend
+    container_name: memoria_frontend
+    ports:
+      - "4200:80"
+    depends_on:
+      - gateway
+    networks:
+      - memoria-net
+
+volumes:
+  postgres_data:
+  keycloak_data:
+
+networks:
+  memoria-net:
+    driver: bridge
