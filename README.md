@@ -102,23 +102,7 @@ Le projet est composé d’un **frontend Angular**, de **plusieurs backends Spri
 
 ---
 
-## Les microservices — rôle de chacun
 
-| Service | Techno | Port | Rôle simple |
-|---|---|---|---|
-| **MemorIA_Backend** (`backend-main`) | Spring Boot | 8080 | Utilisateurs, auth interne, notifications — **catch-all** `/api/**` |
-| **MemorIA_Backend2** | Spring Boot | 8081 | Traitements médicaux, alertes, géolocalisation (positions, zones autorisées, historique), disponibilités |
-| **MemorIA_Backendgestioncommunaute** | Spring Boot | 8082 | Communauté (posts, forum) + WebSocket présence (`/ws/presence`) |
-| **MemorIA_Backendgestionactivitepublication** | Spring Boot | 8083 | Activités, séances, abonnements, réservations, dashboard, stats, soignants, WebSocket STOMP |
-| **MemorIA_BackendJesser** | Spring Boot | 8084 | Dossiers médicaux, accompagnants, patients (vue Jesser), administrateurs |
-| **MemorIA_BackendFatma** | Spring Boot | 8085 | Planning patient, planning médecin, chat, caregivers |
-| **memoria-backendOS** | Spring Boot | 8087 | Rendez-vous / appointments |
-| **cognitive-test-module-beckend** | Spring Boot | 8090 | Tests cognitifs (5 mots, mots croisés, reconnaissance de visages), recommandations, assignations |
-| **MemorIA_NodeDonation** | Node.js | 8086 | Module donations (enregistré sur Eureka en tant que `MemorIA-donation`) |
-| **python code** | Python Flask | 5000 | Lanceur Python (scripts auxiliaires) |
-| **MemorIA_Frontend** | Angular (nginx) | 4200 | Interface utilisateur |
-
----
 
 ## Démarrage rapide
 
@@ -171,32 +155,12 @@ Dans [docker-compose.yml](docker-compose.yml) :
 ## Flux typique d’une requête
 
 1. L’utilisateur se connecte sur le frontend → **Keycloak** renvoie un JWT.
-2. Le frontend appelle `GET http://localhost:9090/api/patients/42` avec le JWT.
-3. La **Gateway** valide le JWT (signature + issuer), regarde le chemin → route vers `MemorIA-backend-jesser`.
+2. Le frontend appelle `GET http://localhost:9090/api` avec le JWT.
+3. La **Gateway** valide le JWT (signature + issuer)`.
 4. **Eureka** indique à la Gateway l’adresse réelle du service.
 5. Le backend répond. Si besoin, il appelle un autre service via **Feign** (ex: pour récupérer l’utilisateur).
 6. La Gateway renvoie la réponse au frontend.
 
 ---
 
-## Structure du dépôt
-
-```
-.
-├── docker-compose.yml          # Orchestration de tout
-├── EurekaServ/                 # Service registry
-├── Gateway/                    # API Gateway + SecurityConfig JWT
-├── keycloak/import/            # Export realm Keycloak (auto-import)
-├── MemorIA_Backend/            # Service users/auth/notifications
-├── MemorIA_Backend2/           # Traitements, géoloc, alertes
-├── MemorIA_Backendgestioncommunaute/
-├── MemorIA_Backendgestionactivitepublication/
-├── MemorIA_BackendJesser/      # Dossiers médicaux
-├── MemorIA_BackendFatma/       # Planning, chat
-├── memoria-backendOS/          # Rendez-vous
-├── cognitive-test-module-beckend/
-├── MemorIA_NodeDonation/       # Node.js
-├── python code/                # Flask
-├── MemorIA_Frontend/           # Angular
-└── uploads/                    # Fichiers uploadés
-```
+`
